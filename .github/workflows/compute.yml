@@ -1,4 +1,4 @@
-# GlonetX build & test workflow, 26.12.0. No project code, cache or artifacts.
+# GlonetX build & test workflow, 26.12.1. No project code, cache or artifacts.
 name: Compute
 on:
   repository_dispatch:
@@ -32,6 +32,7 @@ jobs:
           import { spawn } from "node:child_process";
           import {
             mkdtempSync,
+            chmodSync,
             readFileSync,
             writeFileSync,
             lstatSync,
@@ -304,6 +305,9 @@ jobs:
           function environment(root, env = process.env) {
             const out = {
               CI: "true",
+              // Dependencies live in a fresh throwaway home. Avoid immutable Go module
+              // directories that block removal of the isolated workspace on exit.
+              GOFLAGS: "-modcacherw",
               COPYFILE_DISABLE: "1",
               LANG: "en_US.UTF-8",
               LC_ALL: "en_US.UTF-8",
@@ -356,11 +360,32 @@ jobs:
               child.once("close", (code) => resolve(code === 0));
             });
           }
+          function removeWorkspace(root) {
+            const options = { recursive: true, force: true, maxRetries: 3 };
+            try {
+              rmSync(root, options);
+            } catch (error) {
+              let unlock2 = function(path) {
+                const stat = lstatSync(path);
+                if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+                if ((stat.mode & 448) !== 448) chmodSync(path, 448);
+                for (const entry of readdirSync(path, { withFileTypes: true })) {
+                  if (entry.isDirectory()) unlock2(join(path, entry.name));
+                }
+              };
+              var unlock = unlock2;
+              if (!["EACCES", "EPERM", "ENOTEMPTY"].includes(error.code) || process.platform === "win32")
+                throw error;
+              unlock2(root);
+              rmSync(root, options);
+            }
+          }
           async function execute(root, env = process.env) {
             const cwd = join(root, "task"), files = join(root, "files");
             for (const dir of [cwd, files, join(root, "home"), join(root, "tmp"), join(cwd, "work")])
               mkdirSync(dir, { mode: 448 });
             const clean = environment(root, env);
+            const tar = process.platform === "win32" ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
             const chunks = [];
             let bytes = 0;
             const record = (chunk) => {
@@ -370,8 +395,7 @@ jobs:
             };
             let ok = false, names = [];
             try {
-              const input = join(root, "input.tar");
-              guard(await run("tar", ["-xf", input], cwd, clean, record, 6e4));
+              guard(await run(tar, ["-xf", join("..", "input.tar")], cwd, clean, record, 6e4));
               for (const name of readdirSync(cwd))
                 guard(["input.json", "task.mjs", "src.pack", "core.pack", "work"].includes(name));
               guard(lstatSync(join(cwd, "task.mjs")).isFile());
@@ -401,8 +425,8 @@ jobs:
             write2("trace.log", sanitize(Buffer.concat(chunks, bytes), root) + "\n");
             guard(
               await run(
-                "tar",
-                ["--format=ustar", "-cf", join(root, "output.tar"), "status.json", "trace.log", ...names],
+                tar,
+                ["--format=ustar", "-cf", join("..", "output.tar"), "status.json", "trace.log", ...names],
                 files,
                 clean,
                 () => {
@@ -439,7 +463,7 @@ jobs:
             } finally {
               pipe?.close();
               try {
-                if (root) rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+                if (root) removeWorkspace(root);
               } catch {
                 category = "cleanup";
               }
