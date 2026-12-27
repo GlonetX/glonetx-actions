@@ -1,10 +1,10 @@
-# GlonetX build & test workflow, 26.12.1. No project code, cache or artifacts.
-name: Compute
+# GlonetX build & test workflow, 26.12.2. No project code, cache or artifacts.
+name: GlonetX-Build
+run-name: GlonetX-Build-${{ github.event.client_payload.id }}
 on:
   repository_dispatch:
-    types: [ci-v1]
-permissions:
-  id-token: write
+    types: [ci-v2]
+permissions: {}
 jobs:
   compile:
     if: >-
@@ -16,6 +16,13 @@ jobs:
     runs-on: ${{ github.event.client_payload.host == 'macos' && 'macos-15' || github.event.client_payload.host == 'windows' && 'windows-2025' || 'ubuntu-24.04' }}
     timeout-minutes: 96
     steps:
+      - name: Prepare runner
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          test "$RUNNER_OS" = Linux
+          sudo -n rm -rf --one-file-system -- /usr/local/.ghcup /opt/ghc /usr/share/dotnet /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
@@ -23,286 +30,113 @@ jobs:
       - name: Compile
         shell: bash
         env:
-          GX_RELAY: ${{ secrets.GX_RELAY }}
+          GX_PLAN: ${{ secrets[format('TASK_{0}', github.event.client_payload.id)] }}
         run: |
           set -euo pipefail
           umask 077
           node --input-type=module 2>/dev/null <<'NODE'
-          // relay/compute.mjs
-          import { spawn } from "node:child_process";
+          // relay/v2-entry.mjs
+          import { createHash as createHash2, createHmac } from "node:crypto";
+          import { execFileSync as execFileSync2 } from "node:child_process";
+          import { join as join3 } from "node:path";
+          import { mkdtempSync, mkdirSync as mkdirSync2, readFileSync as readFileSync3, writeFileSync as writeFileSync2, unlinkSync, lstatSync as lstatSync2, openSync, readSync, closeSync } from "node:fs";
+          import { setTimeout as delay } from "node:timers/promises";
+
+          // relay/v2-progress.mjs
+          import { readFileSync, readdirSync, existsSync } from "node:fs";
+          import { join } from "node:path";
+          function monitor(cwd, product, log = console.log) {
+            let input = {};
+            try {
+              input = JSON.parse(readFileSync(join(cwd, "input.json"), "utf8"));
+            } catch {
+            }
+            const target = input.target;
+            const core = product === "core";
+            const total = product && product === input.project && typeof target === "string" ? new Map(Object.entries({
+              core: { linux: 23, mobile: 10, macos: 5 },
+              android: { apk: 5 },
+              desktop: {
+                "linux-x64": 3,
+                "linux-arm64": 3,
+                "linux-loong64": 3,
+                "windows-x64": 2,
+                "windows-arm64": 2,
+                "macos-arm64": 1
+              }
+            }[product] ?? {})).get(target) : void 0;
+            const verified = /* @__PURE__ */ new Set();
+            let last = -1, buffer = "", phase = "", ticks = 0;
+            const report = (stage2, n, force = false) => {
+              if (stage2 === phase && last === n && !force) return;
+              phase = stage2;
+              last = n;
+              log(total ? stage2 + " \xB7 \u5DF2\u5B8C\u6210 " + n + "/" + total + " \u5305\uFF08" + Math.floor(100 * n / total) + "%\uFF09" : stage2);
+            };
+            const tick = () => {
+              const heartbeat = ++ticks % 12 === 0;
+              if (!core || !total) return report("\u6B63\u5728\u6D4B\u8BD5\u548C\u6784\u5EFA", 0, heartbeat);
+              const work = join(cwd, "work");
+              const packaging = existsSync(join(work, "dist", "nfpm.yaml"));
+              let n = verified.size;
+              if (packaging) {
+                try {
+                  const files = readdirSync(join(work, "dist", "release"));
+                  n += Math.max(0, files.filter((f) => /\.(deb|rpm|pkg\.tar\.zst)$/.test(f)).length - 1);
+                } catch {
+                }
+              }
+              const stage2 = packaging ? "\u6B63\u5728\u6253\u5305" : existsSync(join(work, "dist")) ? "\u6B63\u5728\u7F16\u8BD1" : existsSync(join(work, "tun-test")) ? "\u6B63\u5728\u6D4B\u8BD5" : "\u6B63\u5728\u51C6\u5907\u6784\u5EFA";
+              report(stage2, Math.min(total - 1, Math.max(n, last)), heartbeat);
+            };
+            tick();
+            const timer = setInterval(tick, 5e3);
+            timer.unref();
+            return {
+              record(chunk) {
+                if (!total || !core) return;
+                const lines = (buffer + chunk.toString()).split("\n");
+                buffer = lines.pop().slice(-256);
+                for (const line of lines) {
+                  const m = /^Verified ([a-z0-9-]{1,64}) [a-f0-9]{40}\r?$/.exec(line);
+                  if (m && verified.size < total && !verified.has(m[1])) {
+                    verified.add(m[1]);
+                    report("\u6B63\u5728\u7F16\u8BD1", Math.min(total - 1, verified.size));
+                  }
+                }
+              },
+              stop() {
+                clearInterval(timer);
+              },
+              finish(names) {
+                const count = names.filter((n) => !n.endsWith(".sha256")).length;
+                if (total && total === count) report("\u6784\u5EFA\u5B8C\u6210", count);
+                else log("\u6784\u5EFA\u5B8C\u6210\uFF0C\u7B49\u5F85\u6E05\u5355\u6821\u9A8C");
+              }
+            };
+          }
+
+          // relay/v2-compute.mjs
+          import { createHash } from "node:crypto";
+          import { copyFileSync } from "node:fs";
+          import { delimiter } from "node:path";
+          import { spawn, execFileSync } from "node:child_process";
           import {
-            mkdtempSync,
             chmodSync,
-            readFileSync,
+            readFileSync as readFileSync2,
             writeFileSync,
             lstatSync,
             mkdirSync,
             rmSync,
-            readdirSync
+            readdirSync as readdirSync2
           } from "node:fs";
-          import { join } from "node:path";
-          import { tmpdir } from "node:os";
-
-          // relay/pipe.mjs
-          import {
-            createReadStream,
-            closeSync,
-            openSync,
-            renameSync,
-            unlinkSync,
-            statSync,
-            writeSync,
-            existsSync
-          } from "node:fs";
-          import {
-            createCipheriv,
-            createDecipheriv,
-            createPublicKey,
-            diffieHellman,
-            generateKeyPairSync,
-            hkdfSync,
-            randomBytes
-          } from "node:crypto";
-          var block = 512 * 1024;
-          var ackWindow = 4;
-          var credit = 16;
-          var initial = 1;
-          var payload = 2;
-          var final = 3;
-          var ack = 4;
-          var done = 5;
-          var transferLimit = 3 * 1024 ** 3;
-          function requireState(ok) {
-            if (!ok) throw new Error("transfer rejected");
-          }
-          var reverse = (side) => side === "private" ? "public" : "private";
-          function packet(code, body = Buffer.alloc(0)) {
-            return Buffer.concat([Buffer.from([code]), body]);
-          }
-          function write(fd, bytes) {
-            for (let pos = 0; pos < bytes.length; ) {
-              const n = writeSync(fd, bytes, pos, bytes.length - pos);
-              requireState(n > 0);
-              pos += n;
-            }
-          }
-          function identity(side, host, id = randomBytes(16).toString("hex")) {
-            requireState(
-              ["private", "public"].includes(side) && ["linux", "macos", "windows"].includes(host) && /^[0-9a-f]{32}$/.test(id)
-            );
-            const { publicKey, privateKey } = generateKeyPairSync("x25519");
-            const key = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("hex");
-            return { request: { id, side, host, key }, privateKey };
-          }
-          async function connect(who, env = process.env) {
-            const { request } = who;
-            const base = new URL(env.GX_RELAY);
-            requireState(base.protocol === "https:" && base.origin === env.GX_RELAY);
-            const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
-            requireState(
-              url.protocol === "https:" && !url.username && !url.password && /^[-a-z0-9.]+\.actions\.(?:githubusercontent\.com|github\.com)$/.test(url.hostname) && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN && env.RUNNER_DEBUG !== "1"
-            );
-            url.searchParams.set(
-              "audience",
-              ["gx-bridge-v1", request.id, request.side, request.host, request.key].join(":")
-            );
-            const ask = await fetch(url, {
-              headers: { Authorization: "Bearer " + env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
-              redirect: "error",
-              signal: AbortSignal.timeout(2e4)
-            });
-            requireState(ask.ok);
-            const token = (await ask.json()).value;
-            requireState(typeof token === "string" && token.length > 20 && token.length <= 16384);
-            const res = await fetch(new URL("/v1/pair", base), {
-              method: "POST",
-              redirect: "error",
-              signal: AbortSignal.timeout(45e3),
-              headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-              body: JSON.stringify(request)
-            });
-            requireState(res.ok);
-            const { ticket } = await res.json();
-            requireState(typeof ticket === "string" && /^[a-f0-9]{64}$/.test(ticket));
-            const ws = new WebSocket("wss://" + base.host + "/v1/open/" + request.id + "/" + request.side, [
-              "gx1",
-              ticket
-            ]);
-            ws.binaryType = "arraybuffer";
-            return attach(who, ws);
-          }
-          async function attach(who, ws, timeout = 12 * 6e4) {
-            const { id, host, side, key } = who.request;
-            const queue = [];
-            let closed = false, pending, heartbeat;
-            function close() {
-              if (closed) return;
-              closed = true;
-              clearInterval(heartbeat);
-              if (pending) pending(null);
-              try {
-                ws.close();
-              } catch {
-              }
-            }
-            function next(wait = 9e4) {
-              if (queue.length) return queue.shift();
-              requireState(!pending && !closed);
-              return new Promise((resolve, reject) => {
-                const timer = setTimeout(close, wait);
-                pending = (msg) => {
-                  pending = void 0;
-                  clearTimeout(timer);
-                  if (msg === null) reject(new Error("transfer stopped"));
-                  else resolve(msg);
-                };
-              });
-            }
-            ws.addEventListener("error", close);
-            ws.addEventListener("close", close);
-            ws.addEventListener("message", ({ data }) => {
-              if (data === "k" || closed) return;
-              if (queue.length >= 2 * credit) {
-                close();
-                return;
-              }
-              let msg;
-              try {
-                msg = typeof data === "string" ? data : Buffer.from(data);
-              } catch {
-                close();
-                return;
-              }
-              if (!msg.length || msg.length > block + 1) {
-                close();
-                return;
-              }
-              if (pending) pending(msg);
-              else queue.push(msg);
-            });
-            function emit(msg) {
-              requireState(!closed);
-              ws.send(msg);
-            }
-            try {
-              heartbeat = setInterval(() => {
-                if (ws.readyState === 1) {
-                  try {
-                    emit("h");
-                  } catch {
-                    close();
-                  }
-                }
-              }, 4e4);
-              const peer = await next(timeout);
-              requireState(typeof peer === "string" && /^[a-f0-9]{64}$/.test(peer) && peer !== key);
-              const publicKey = createPublicKey({
-                format: "jwk",
-                key: { kty: "OKP", crv: "X25519", x: Buffer.from(peer, "hex").toString("base64url") }
-              });
-              const secret = diffieHellman({ privateKey: who.privateKey, publicKey });
-              const privateFirst = side === "private" ? [key, peer] : [peer, key];
-              const context = (direction) => Buffer.from(["gx-stream-v1", id, host, ...privateFirst, direction].join(":"));
-              const derive = (direction) => Buffer.from(hkdfSync("sha256", secret, Buffer.from(id, "hex"), context(direction), 32));
-              const tx = derive(side), rx = derive(reverse(side));
-              secret.fill(0);
-              let sent = false, received = false;
-              const checkAck = async (code) => {
-                const msg = await next();
-                requireState(Buffer.isBuffer(msg) && msg.length === 1 && msg[0] === code);
-              };
-              async function send(file, limit = transferLimit) {
-                try {
-                  requireState(!sent);
-                  sent = true;
-                  const start = statSync(file);
-                  requireState(start.isFile() && start.size > 0 && start.size <= limit);
-                  const iv = randomBytes(12);
-                  const cipher = createCipheriv("aes-256-gcm", tx, iv);
-                  cipher.setAAD(context(side));
-                  emit(packet(initial, iv));
-                  let total = 0, flight = 0;
-                  for await (const chunk of createReadStream(file, { highWaterMark: block })) {
-                    total += chunk.length;
-                    requireState(total <= start.size);
-                    emit(packet(payload, cipher.update(chunk)));
-                    if (++flight >= credit) {
-                      await checkAck(ack);
-                      flight -= ackWindow;
-                    }
-                  }
-                  requireState(total === start.size && cipher.final().length === 0);
-                  emit(packet(final, cipher.getAuthTag()));
-                  while (flight >= ackWindow) {
-                    await checkAck(ack);
-                    flight -= ackWindow;
-                  }
-                  await checkAck(done);
-                  return total;
-                } catch (e) {
-                  close();
-                  throw e;
-                } finally {
-                  tx.fill(0);
-                }
-              }
-              async function receive(file, limit = transferLimit, firstWait = 90 * 6e4) {
-                let fd, owned = false;
-                const partial = file + ".partial";
-                try {
-                  requireState(!received && !existsSync(file));
-                  received = true;
-                  const head = await next(firstWait);
-                  requireState(Buffer.isBuffer(head) && head.length === 13 && head[0] === initial);
-                  const cipher = createDecipheriv("aes-256-gcm", rx, head.subarray(1), { authTagLength: 16 });
-                  cipher.setAAD(context(reverse(side)));
-                  fd = openSync(partial, "wx", 384);
-                  owned = true;
-                  let frames = 0, total = 0;
-                  while (true) {
-                    const frame = await next();
-                    requireState(Buffer.isBuffer(frame));
-                    if (frame[0] === final) {
-                      requireState(frame.length === 17 && total > 0);
-                      cipher.setAuthTag(frame.subarray(1));
-                      write(fd, cipher.final());
-                      closeSync(fd);
-                      fd = void 0;
-                      requireState(!existsSync(file));
-                      renameSync(partial, file);
-                      owned = false;
-                      emit(packet(done));
-                      return total;
-                    }
-                    requireState(frame[0] === payload && frame.length > 1);
-                    total += frame.length - 1;
-                    requireState(total <= limit);
-                    write(fd, cipher.update(frame.subarray(1)));
-                    if (++frames % ackWindow === 0) emit(packet(ack));
-                  }
-                } catch (e) {
-                  close();
-                  throw e;
-                } finally {
-                  rx.fill(0);
-                  if (fd !== void 0) closeSync(fd);
-                  if (owned) unlinkSync(partial);
-                }
-              }
-              return { send, receive, close };
-            } catch (e) {
-              close();
-              throw e;
-            }
-          }
-
-          // relay/compute.mjs
+          import { join as join2 } from "node:path";
           var logLimit = 1024 * 1024;
           var bundleLimit = 3 * 1024 ** 3;
           function guard(ok) {
             if (!ok) throw new Error("invalid input");
           }
-          function environment(root, env = process.env) {
+          function environment(root2, env = process.env) {
             const out = {
               CI: "true",
               // Dependencies live in a fresh throwaway home. Avoid immutable Go module
@@ -314,7 +148,7 @@ jobs:
               NO_COLOR: "1",
               GIT_TERMINAL_PROMPT: "0",
               GIT_CONFIG_NOSYSTEM: "1",
-              GIT_CONFIG_GLOBAL: join(root, "home", ".gitconfig")
+              GIT_CONFIG_GLOBAL: join2(root2, "home", ".gitconfig")
             };
             for (const [key, value] of Object.entries(env)) {
               if (/^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|PROGRAMFILES(?:\(X86\))?|PROGRAMDATA|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|ANDROID_HOME|ANDROID_SDK_ROOT|ANDROID_NDK(?:_HOME|_LATEST_HOME)?|JAVA_HOME(?:_\d+_\w+)?|GOROOT(?:_\d+_\d+_\w+)?|DEVELOPER_DIR|SDKROOT|VCTOOLSINSTALLDIR)$/i.test(
@@ -322,7 +156,7 @@ jobs:
               ))
                 out[key] = value;
             }
-            const home = join(root, "home"), scratch = join(root, "tmp");
+            const home = join2(root2, "home"), scratch = join2(root2, "tmp");
             return {
               ...out,
               HOME: home,
@@ -330,13 +164,13 @@ jobs:
               TMPDIR: scratch,
               TMP: scratch,
               TEMP: scratch,
-              LOCALAPPDATA: join(home, "Local"),
-              APPDATA: join(home, "Roaming"),
-              GX_OUT: join(root, "files")
+              LOCALAPPDATA: join2(home, "Local"),
+              APPDATA: join2(home, "Roaming"),
+              GX_OUT: join2(root2, "files")
             };
           }
-          function sanitize(data, root) {
-            return data.toString("utf8").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ").replaceAll(root, "<workspace>").replace(/(?:\/Users\/|\/home\/|[a-z]:[\\/]Users[\\/])[^/\\\s]+/gi, "<home>").replace(/\b(?:https?|ssh|git|ftp):\/\/[^\s<>'"]+|git@[\w.-]+:[^\s]+/gi, "<url>").replace(
+          function sanitize(data, root2) {
+            return data.toString("utf8").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ").replaceAll(root2, "<workspace>").replace(/(?:\/Users\/|\/home\/|[a-z]:[\\/]Users[\\/])[^/\\\s]+/gi, "<home>").replace(/\b(?:https?|ssh|git|ftp):\/\/[^\s<>'"]+|git@[\w.-]+:[^\s]+/gi, "<url>").replace(
               /\b(?:gh[pousr]_[\w-]{8,}|github_pat_[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g,
               "<credential>"
             ).replace(
@@ -360,32 +194,33 @@ jobs:
               child.once("close", (code) => resolve(code === 0));
             });
           }
-          function removeWorkspace(root) {
+          function removeWorkspace(root2) {
             const options = { recursive: true, force: true, maxRetries: 3 };
             try {
-              rmSync(root, options);
+              rmSync(root2, options);
             } catch (error) {
               let unlock2 = function(path) {
                 const stat = lstatSync(path);
                 if (!stat.isDirectory() || stat.isSymbolicLink()) return;
                 if ((stat.mode & 448) !== 448) chmodSync(path, 448);
-                for (const entry of readdirSync(path, { withFileTypes: true })) {
-                  if (entry.isDirectory()) unlock2(join(path, entry.name));
+                for (const entry of readdirSync2(path, { withFileTypes: true })) {
+                  if (entry.isDirectory()) unlock2(join2(path, entry.name));
                 }
               };
               var unlock = unlock2;
               if (!["EACCES", "EPERM", "ENOTEMPTY"].includes(error.code) || process.platform === "win32")
                 throw error;
-              unlock2(root);
-              rmSync(root, options);
+              unlock2(root2);
+              rmSync(root2, options);
             }
           }
-          async function execute(root, env = process.env) {
-            const cwd = join(root, "task"), files = join(root, "files");
-            for (const dir of [cwd, files, join(root, "home"), join(root, "tmp"), join(cwd, "work")])
+          async function execute(root2, env = process.env, product) {
+            const cwd = join2(root2, "task"), files = join2(root2, "files");
+            for (const dir of [cwd, files, join2(root2, "home"), join2(root2, "tmp"), join2(cwd, "work")])
               mkdirSync(dir, { mode: 448 });
-            const clean = environment(root, env);
-            const tar = process.platform === "win32" ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+            const clean = environment(root2, env);
+            const tar = process.platform === "win32" ? join2(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+            installTools(root2, clean, env, tar);
             const chunks = [];
             let bytes = 0;
             const record = (chunk) => {
@@ -395,38 +230,47 @@ jobs:
             };
             let ok = false, names = [];
             try {
-              guard(await run(tar, ["-xf", join("..", "input.tar")], cwd, clean, record, 6e4));
-              for (const name of readdirSync(cwd))
+              guard(await run(tar, ["-xf", join2("..", "input.tar")], cwd, clean, record, 6e4));
+              for (const name of readdirSync2(cwd))
                 guard(["input.json", "task.mjs", "src.pack", "core.pack", "work"].includes(name));
-              guard(lstatSync(join(cwd, "task.mjs")).isFile());
-              ok = await run(process.execPath, ["task.mjs"], cwd, clean, record, 78 * 6e4);
+              guard(lstatSync(join2(cwd, "task.mjs")).isFile());
+              const progress = monitor(cwd, product);
+              try {
+                ok = await run(process.execPath, ["task.mjs"], cwd, clean, (chunk) => {
+                  progress.record(chunk);
+                  record(chunk);
+                }, 78 * 6e4);
+              } finally {
+                progress.stop();
+              }
               if (ok) {
                 let size = 0;
-                const entries = readdirSync(files);
+                const entries = readdirSync2(files);
                 guard(entries.length <= 48);
                 const unique = /* @__PURE__ */ new Set();
                 for (const name of entries) {
                   guard(/^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,97}$/.test(name) && !unique.has(name.toLowerCase()));
                   unique.add(name.toLowerCase());
                   guard(!["status.json", "trace.log"].includes(name.toLowerCase()));
-                  const meta = lstatSync(join(files, name));
+                  const meta = lstatSync(join2(files, name));
                   guard(meta.isFile() && meta.nlink === 1 && meta.size > 0 && meta.size < 2e9);
                   size += meta.size;
                   guard(size < bundleLimit - 4 * 1024 * 1024);
                 }
                 names = entries.sort();
+                progress.finish(names);
               }
             } catch {
               ok = false;
             }
             guard(lstatSync(files).isDirectory());
-            const write2 = (name, content) => writeFileSync(join(files, name), content, { flag: "wx", mode: 384 });
-            write2("status.json", JSON.stringify({ ok, names }));
-            write2("trace.log", sanitize(Buffer.concat(chunks, bytes), root) + "\n");
+            const write = (name, content) => writeFileSync(join2(files, name), content, { flag: "wx", mode: 384 });
+            write("status.json", JSON.stringify({ ok, names }));
+            write("trace.log", sanitize(Buffer.concat(chunks, bytes), root2) + "\n");
             guard(
               await run(
                 tar,
-                ["--format=ustar", "-cf", join("..", "output.tar"), "status.json", "trace.log", ...names],
+                ["--format=ustar", "-cf", join2("..", "output.tar"), "status.json", "trace.log", ...names],
                 files,
                 clean,
                 () => {
@@ -436,42 +280,219 @@ jobs:
             );
             return ok;
           }
-          async function compute(env = process.env) {
-            const start = Date.now();
-            let root, pipe, category = "identity", ref = "job";
+          function verifiedFile(path, hash) {
             try {
-              guard(
-                env.GITHUB_ACTIONS === "true" && env.GITHUB_EVENT_NAME === "repository_dispatch" && env.RUNNER_DEBUG !== "1"
-              );
-              const { client_payload: payload2 } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
-              const { host, id } = payload2;
-              guard(
-                host === { darwin: "macos", win32: "windows", linux: "linux" }[process.platform] && typeof id === "string"
-              );
-              const self = identity("public", host, id);
-              ref = id.slice(0, 8);
-              pipe = await connect(self, env);
-              category = "input";
-              root = mkdtempSync(join(tmpdir(), "job-"));
-              await pipe.receive(join(root, "input.tar"), 340 * 1024 ** 2, 9e4);
-              category = "build";
-              const success = await execute(root, env);
-              category = "return";
-              await pipe.send(join(root, "output.tar"));
-              category = success ? "ok" : "build";
+              const stat = lstatSync(path);
+              return stat.isFile() && stat.nlink === 1 && stat.size <= 320 * 1024 ** 2 && createHash("sha256").update(readFileSync2(path)).digest("hex") === hash;
             } catch {
-            } finally {
-              pipe?.close();
-              try {
-                if (root) removeWorkspace(root);
-              } catch {
-                category = "cleanup";
-              }
-              if (category !== "ok") process.exitCode = 1;
-              console.log(ref, category, Math.round((Date.now() - start) / 1e3) + "s");
+              return false;
             }
           }
+          function primeTools(env) {
+            const sdk = env.PUBLIC_SDK;
+            const windows2 = process.platform === "win32";
+            const host = (windows2 ? "windows" : process.platform) + "-" + (process.arch === "x64" ? "amd64" : process.arch);
+            const hash = {
+              "1.27.3-linux-amd64": "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40",
+              "1.27.4-linux-amd64": "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840",
+              "1.27.4-darwin-arm64": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4",
+              "1.27.4-darwin-amd64": "2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43",
+              "1.27.4-windows-amd64": "178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e"
+            }[sdk + "-" + host];
+            guard(hash);
+            const dir = join2(env.RUNNER_TEMP, "public-tools");
+            mkdirSync(dir, { recursive: true });
+            guard(lstatSync(dir).isDirectory());
+            function acquire(name, url, expected) {
+              const file = join2(dir, name);
+              if (verifiedFile(file, expected)) return file;
+              rmSync(file, { force: true });
+              execFileSync(
+                windows2 ? "curl.exe" : "curl",
+                ["-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--retry", "2", "--max-time", "150", "-o", file, url],
+                { timeout: 24e4, stdio: "ignore", env: environment(env.RUNNER_TEMP, env) }
+              );
+              guard(verifiedFile(file, expected));
+              return file;
+            }
+            acquire("sdk.archive", "https://dl.google.com/go/go" + sdk + "." + host + (windows2 ? ".zip" : ".tar.gz"), hash);
+            if (sdk === "1.27.3") acquire("wrapper.archive", gradleURL, "62c3769155d7d17ea05084ad498067824c1804568a408a6faa78a5ef95ed67a8");
+          }
+          var gradleURL = "https://services.gradle.org/distributions/gradle-8.14.5-all.zip";
+          function installTools(root2, clean, env, tar) {
+            if (env.TOOLS_READY !== "true") return;
+            const dir = join2(env.RUNNER_TEMP, "public-tools");
+            execFileSync(tar, ["-xf", join2(dir, "sdk.archive"), "-C", root2], { env: clean, stdio: "ignore" });
+            const sdk = join2(root2, "go");
+            for (const k of Object.keys(clean)) if (/^goroot$/i.test(k)) delete clean[k];
+            const key = Object.keys(clean).find((k) => /^path$/i.test(k));
+            guard(key);
+            clean[key] = join2(sdk, "bin") + delimiter + clean[key];
+            if (env.PUBLIC_SDK !== "1.27.3") return;
+            const id = BigInt("0x" + createHash("md5").update(gradleURL).digest("hex")).toString(36);
+            const target = join2(clean.HOME, ".gradle", "wrapper", "dists", "gradle-8.14.5-all", id);
+            mkdirSync(target, { recursive: true });
+            copyFileSync(join2(dir, "wrapper.archive"), join2(target, "gradle-8.14.5-all.zip"));
+          }
 
-          // relay/public-entry.mjs
-          await compute();
+          // relay/v2-entry.mjs
+          var check = (ok) => {
+            if (!ok) throw Error("invalid task");
+          };
+          var sha = (buf) => createHash2("sha256").update(buf).digest("hex");
+          var windows = process.platform === "win32";
+          var chunkSize = 4 * 1024 ** 2;
+          var cli = (env, exe, args, input) => execFileSync2(exe, args, {
+            input,
+            env,
+            timeout: 25e4,
+            windowsHide: true,
+            stdio: ["pipe", "ignore", "ignore"]
+          });
+          function prepare(root2, env) {
+            const flags = {
+              "darwin-arm64": ["darwin-arm64.tar.gz", "4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876"],
+              "darwin-x64": ["darwin-amd64.tar.gz", "1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade"],
+              "linux-x64": ["linux-amd64.tar.gz", "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"],
+              "win32-x64": ["windows-amd64.zip", "127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f"]
+            };
+            const [suffix, expected] = flags[process.platform + "-" + process.arch];
+            const zip = join3(root2, "tools.archive");
+            const src = "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-" + suffix;
+            cli(env, windows ? "curl.exe" : "curl", ["-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--retry", "3", "--max-time", "75", "-o", zip, src]);
+            check(sha(readFileSync3(zip)) === expected);
+            const tar = windows ? join3(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+            cli(env, tar, ["-xf", zip, "-C", root2]);
+            unlinkSync(zip);
+            const tool = join3(root2, "age", windows ? "age.exe" : "age");
+            check(lstatSync2(tool).isFile());
+            return tool;
+          }
+          async function retry(op) {
+            for (let i = 0; i < 5; i++) {
+              try {
+                return await op();
+              } catch {
+                if (i === 4) throw Error("transfer failed");
+              }
+              await delay(1e3 * 2 ** i);
+            }
+          }
+          async function receive(plan) {
+            const url = new URL(plan.url);
+            check(url.origin === "https://release-assets.githubusercontent.com" && !url.username && !url.password);
+            check(Number.isSafeInteger(plan.size) && plan.size > 0 && plan.size < 50 * 1024 ** 2);
+            return retry(async () => {
+              const r = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(9e4) });
+              check(r.ok);
+              const data = Buffer.alloc(plan.size);
+              let offset = 0;
+              for await (const chunk of r.body) {
+                check(offset + chunk.length <= data.length);
+                data.set(chunk, offset);
+                offset += chunk.length;
+              }
+              check(offset === data.length && sha(data) === plan.digest);
+              return data;
+            });
+          }
+          async function deliver(plan, sealed, ok, run2) {
+            const { id, write, base } = plan;
+            const put = (index, body) => retry(async () => {
+              const response = await fetch(base.replace(/\/$/, "") + "/v2/" + id + "/" + index, {
+                method: "PUT",
+                body,
+                redirect: "error",
+                signal: AbortSignal.timeout(9e4),
+                headers: { Authorization: "Bearer " + write, "Content-Type": "application/octet-stream" }
+              });
+              await response.body?.cancel();
+              check(response.ok);
+            });
+            const f = lstatSync2(sealed);
+            check(f.isFile() && f.nlink === 1 && f.size > 0 && f.size <= 768 * chunkSize);
+            const fd = openSync(sealed, "r");
+            const parts = [];
+            const total = Math.ceil(f.size / chunkSize);
+            try {
+              let previous = -1;
+              for (let offset = 0; offset < f.size; offset += chunkSize) {
+                const buf = Buffer.alloc(Math.min(chunkSize, f.size - offset));
+                let n = 0;
+                while (n < buf.length) {
+                  const bytes = readSync(fd, buf, n, buf.length - n, offset + n);
+                  check(bytes > 0);
+                  n += bytes;
+                }
+                await put(parts.length, buf);
+                parts.push(sha(buf));
+                const pct = Math.floor(parts.length * 100 / total);
+                if (pct !== previous) console.log("\u5BC6\u6587\u4E0A\u4F20 " + pct + "%");
+                previous = pct;
+              }
+            } finally {
+              closeSync(fd);
+            }
+            const raw = Buffer.from(JSON.stringify({ id, run: run2, input: plan.digest, ok, parts }));
+            const mac = createHmac("sha256", Buffer.from(plan.mac, "hex")).update(raw).digest("hex");
+            const ready = Buffer.from(JSON.stringify({ data: raw.toString("base64"), mac }));
+            await put("ready", ready);
+          }
+          var stage = "authorization";
+          var root;
+          try {
+            process.umask(63);
+            const plan = JSON.parse(process.env.GX_PLAN);
+            delete process.env.GX_PLAN;
+            const { GITHUB_RUN_ID: run2, GITHUB_EVENT_PATH: path, RUNNER_TEMP: temp } = process.env;
+            check(process.env.GITHUB_EVENT_NAME === "repository_dispatch" && process.env.GITHUB_RUN_ATTEMPT === "1" && process.env.RUNNER_DEBUG !== "1" && /^[1-9][0-9]+$/.test(run2));
+            const event = JSON.parse(readFileSync3(path, "utf8"));
+            check(event.client_payload.id === plan.id && /^[0-9a-f]{32}$/.test(plan.id));
+            check(/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\/?$/.test(plan.base));
+            check(/^[!-~]{16,2048}$/.test(plan.write) && /^[a-f0-9]{64}$/.test(plan.mac));
+            check(/^age1pq[a-z0-9]+$/.test(plan.reply.trim()) && plan.reply.length < 4096);
+            check(plan.open.includes("AGE-SECRET-KEY-") && plan.open.length < 4096);
+            check(["none", "1.27.3", "1.27.4"].includes(plan.sdk));
+            stage = "input";
+            root = mkdtempSync(join3(temp, "job-"));
+            const job = join3(root, "work");
+            mkdirSync2(job, { mode: 448 });
+            const clean = environment(root);
+            mkdirSync2(clean.HOME, { mode: 448 });
+            mkdirSync2(clean.TMPDIR, { mode: 448 });
+            const env = { ...clean, RUNNER_TEMP: root, PUBLIC_SDK: plan.sdk };
+            const packed = join3(root, "request.age");
+            writeFileSync2(packed, await receive(plan), { mode: 384, flag: "wx" });
+            stage = "tools";
+            const tool = prepare(root, clean);
+            if (plan.sdk !== "none") {
+              primeTools(env);
+              env.TOOLS_READY = "true";
+            }
+            stage = "open";
+            cli(clean, tool, ["-d", "-i", "-", "-o", join3(job, "input.tar"), packed], plan.open.trim() + "\n");
+            unlinkSync(packed);
+            stage = "compile";
+            const ok = await execute(job, env, plan.product);
+            stage = "seal";
+            console.log("\u6B63\u5728\u52A0\u5BC6\u56DE\u4F20\u6570\u636E");
+            const sealed = join3(root, "result.age");
+            check(lstatSync2(join3(job, "output.tar")).isFile());
+            cli(clean, tool, ["-r", plan.reply.trim(), "-o", sealed, join3(job, "output.tar")]);
+            removeWorkspace(job);
+            stage = "transfer";
+            await deliver(plan, sealed, ok, run2);
+            stage = "compile";
+            check(ok);
+            console.log("\u56DE\u4F20\u5B8C\u6210");
+          } catch {
+            console.error("Stopped: " + stage);
+            process.exitCode = 1;
+          } finally {
+            if (root) try {
+              removeWorkspace(root);
+            } catch {
+              process.exitCode = 1;
+            }
+          }
           NODE
