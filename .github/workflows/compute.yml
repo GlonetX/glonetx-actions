@@ -1,0 +1,453 @@
+# GlonetX build & test workflow, 26.12.0. No project code, cache or artifacts.
+name: Compute
+on:
+  repository_dispatch:
+    types: [ci-v1]
+permissions:
+  id-token: write
+jobs:
+  compile:
+    if: >-
+      github.repository == 'GlonetX/glonetx-actions' && github.repository_id == '1512952667' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      github.actor == 'glonetx-build-bot[bot]' &&
+      (github.event.client_payload.host == 'macos' || github.event.client_payload.host == 'windows' ||
+       github.event.client_payload.host == 'linux')
+    runs-on: ${{ github.event.client_payload.host == 'macos' && 'macos-15' || github.event.client_payload.host == 'windows' && 'windows-2025' || 'ubuntu-24.04' }}
+    timeout-minutes: 96
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Compile
+        shell: bash
+        env:
+          GX_RELAY: ${{ secrets.GX_RELAY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          node --input-type=module 2>/dev/null <<'NODE'
+          // relay/compute.mjs
+          import { spawn } from "node:child_process";
+          import {
+            mkdtempSync,
+            readFileSync,
+            writeFileSync,
+            lstatSync,
+            mkdirSync,
+            rmSync,
+            readdirSync
+          } from "node:fs";
+          import { join } from "node:path";
+          import { tmpdir } from "node:os";
+
+          // relay/pipe.mjs
+          import {
+            createReadStream,
+            closeSync,
+            openSync,
+            renameSync,
+            unlinkSync,
+            statSync,
+            writeSync,
+            existsSync
+          } from "node:fs";
+          import {
+            createCipheriv,
+            createDecipheriv,
+            createPublicKey,
+            diffieHellman,
+            generateKeyPairSync,
+            hkdfSync,
+            randomBytes
+          } from "node:crypto";
+          var block = 512 * 1024;
+          var ackWindow = 4;
+          var credit = 16;
+          var initial = 1;
+          var payload = 2;
+          var final = 3;
+          var ack = 4;
+          var done = 5;
+          var transferLimit = 3 * 1024 ** 3;
+          function requireState(ok) {
+            if (!ok) throw new Error("transfer rejected");
+          }
+          var reverse = (side) => side === "private" ? "public" : "private";
+          function packet(code, body = Buffer.alloc(0)) {
+            return Buffer.concat([Buffer.from([code]), body]);
+          }
+          function write(fd, bytes) {
+            for (let pos = 0; pos < bytes.length; ) {
+              const n = writeSync(fd, bytes, pos, bytes.length - pos);
+              requireState(n > 0);
+              pos += n;
+            }
+          }
+          function identity(side, host, id = randomBytes(16).toString("hex")) {
+            requireState(
+              ["private", "public"].includes(side) && ["linux", "macos", "windows"].includes(host) && /^[0-9a-f]{32}$/.test(id)
+            );
+            const { publicKey, privateKey } = generateKeyPairSync("x25519");
+            const key = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url").toString("hex");
+            return { request: { id, side, host, key }, privateKey };
+          }
+          async function connect(who, env = process.env) {
+            const { request } = who;
+            const base = new URL(env.GX_RELAY);
+            requireState(base.protocol === "https:" && base.origin === env.GX_RELAY);
+            const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
+            requireState(
+              url.protocol === "https:" && !url.username && !url.password && /^[-a-z0-9.]+\.actions\.(?:githubusercontent\.com|github\.com)$/.test(url.hostname) && env.ACTIONS_ID_TOKEN_REQUEST_TOKEN && env.RUNNER_DEBUG !== "1"
+            );
+            url.searchParams.set(
+              "audience",
+              ["gx-bridge-v1", request.id, request.side, request.host, request.key].join(":")
+            );
+            const ask = await fetch(url, {
+              headers: { Authorization: "Bearer " + env.ACTIONS_ID_TOKEN_REQUEST_TOKEN },
+              redirect: "error",
+              signal: AbortSignal.timeout(2e4)
+            });
+            requireState(ask.ok);
+            const token = (await ask.json()).value;
+            requireState(typeof token === "string" && token.length > 20 && token.length <= 16384);
+            const res = await fetch(new URL("/v1/pair", base), {
+              method: "POST",
+              redirect: "error",
+              signal: AbortSignal.timeout(45e3),
+              headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+              body: JSON.stringify(request)
+            });
+            requireState(res.ok);
+            const { ticket } = await res.json();
+            requireState(typeof ticket === "string" && /^[a-f0-9]{64}$/.test(ticket));
+            const ws = new WebSocket("wss://" + base.host + "/v1/open/" + request.id + "/" + request.side, [
+              "gx1",
+              ticket
+            ]);
+            ws.binaryType = "arraybuffer";
+            return attach(who, ws);
+          }
+          async function attach(who, ws, timeout = 12 * 6e4) {
+            const { id, host, side, key } = who.request;
+            const queue = [];
+            let closed = false, pending, heartbeat;
+            function close() {
+              if (closed) return;
+              closed = true;
+              clearInterval(heartbeat);
+              if (pending) pending(null);
+              try {
+                ws.close();
+              } catch {
+              }
+            }
+            function next(wait = 9e4) {
+              if (queue.length) return queue.shift();
+              requireState(!pending && !closed);
+              return new Promise((resolve, reject) => {
+                const timer = setTimeout(close, wait);
+                pending = (msg) => {
+                  pending = void 0;
+                  clearTimeout(timer);
+                  if (msg === null) reject(new Error("transfer stopped"));
+                  else resolve(msg);
+                };
+              });
+            }
+            ws.addEventListener("error", close);
+            ws.addEventListener("close", close);
+            ws.addEventListener("message", ({ data }) => {
+              if (data === "k" || closed) return;
+              if (queue.length >= 2 * credit) {
+                close();
+                return;
+              }
+              let msg;
+              try {
+                msg = typeof data === "string" ? data : Buffer.from(data);
+              } catch {
+                close();
+                return;
+              }
+              if (!msg.length || msg.length > block + 1) {
+                close();
+                return;
+              }
+              if (pending) pending(msg);
+              else queue.push(msg);
+            });
+            function emit(msg) {
+              requireState(!closed);
+              ws.send(msg);
+            }
+            try {
+              heartbeat = setInterval(() => {
+                if (ws.readyState === 1) {
+                  try {
+                    emit("h");
+                  } catch {
+                    close();
+                  }
+                }
+              }, 4e4);
+              const peer = await next(timeout);
+              requireState(typeof peer === "string" && /^[a-f0-9]{64}$/.test(peer) && peer !== key);
+              const publicKey = createPublicKey({
+                format: "jwk",
+                key: { kty: "OKP", crv: "X25519", x: Buffer.from(peer, "hex").toString("base64url") }
+              });
+              const secret = diffieHellman({ privateKey: who.privateKey, publicKey });
+              const privateFirst = side === "private" ? [key, peer] : [peer, key];
+              const context = (direction) => Buffer.from(["gx-stream-v1", id, host, ...privateFirst, direction].join(":"));
+              const derive = (direction) => Buffer.from(hkdfSync("sha256", secret, Buffer.from(id, "hex"), context(direction), 32));
+              const tx = derive(side), rx = derive(reverse(side));
+              secret.fill(0);
+              let sent = false, received = false;
+              const checkAck = async (code) => {
+                const msg = await next();
+                requireState(Buffer.isBuffer(msg) && msg.length === 1 && msg[0] === code);
+              };
+              async function send(file, limit = transferLimit) {
+                try {
+                  requireState(!sent);
+                  sent = true;
+                  const start = statSync(file);
+                  requireState(start.isFile() && start.size > 0 && start.size <= limit);
+                  const iv = randomBytes(12);
+                  const cipher = createCipheriv("aes-256-gcm", tx, iv);
+                  cipher.setAAD(context(side));
+                  emit(packet(initial, iv));
+                  let total = 0, flight = 0;
+                  for await (const chunk of createReadStream(file, { highWaterMark: block })) {
+                    total += chunk.length;
+                    requireState(total <= start.size);
+                    emit(packet(payload, cipher.update(chunk)));
+                    if (++flight >= credit) {
+                      await checkAck(ack);
+                      flight -= ackWindow;
+                    }
+                  }
+                  requireState(total === start.size && cipher.final().length === 0);
+                  emit(packet(final, cipher.getAuthTag()));
+                  while (flight >= ackWindow) {
+                    await checkAck(ack);
+                    flight -= ackWindow;
+                  }
+                  await checkAck(done);
+                  return total;
+                } catch (e) {
+                  close();
+                  throw e;
+                } finally {
+                  tx.fill(0);
+                }
+              }
+              async function receive(file, limit = transferLimit, firstWait = 90 * 6e4) {
+                let fd, owned = false;
+                const partial = file + ".partial";
+                try {
+                  requireState(!received && !existsSync(file));
+                  received = true;
+                  const head = await next(firstWait);
+                  requireState(Buffer.isBuffer(head) && head.length === 13 && head[0] === initial);
+                  const cipher = createDecipheriv("aes-256-gcm", rx, head.subarray(1), { authTagLength: 16 });
+                  cipher.setAAD(context(reverse(side)));
+                  fd = openSync(partial, "wx", 384);
+                  owned = true;
+                  let frames = 0, total = 0;
+                  while (true) {
+                    const frame = await next();
+                    requireState(Buffer.isBuffer(frame));
+                    if (frame[0] === final) {
+                      requireState(frame.length === 17 && total > 0);
+                      cipher.setAuthTag(frame.subarray(1));
+                      write(fd, cipher.final());
+                      closeSync(fd);
+                      fd = void 0;
+                      requireState(!existsSync(file));
+                      renameSync(partial, file);
+                      owned = false;
+                      emit(packet(done));
+                      return total;
+                    }
+                    requireState(frame[0] === payload && frame.length > 1);
+                    total += frame.length - 1;
+                    requireState(total <= limit);
+                    write(fd, cipher.update(frame.subarray(1)));
+                    if (++frames % ackWindow === 0) emit(packet(ack));
+                  }
+                } catch (e) {
+                  close();
+                  throw e;
+                } finally {
+                  rx.fill(0);
+                  if (fd !== void 0) closeSync(fd);
+                  if (owned) unlinkSync(partial);
+                }
+              }
+              return { send, receive, close };
+            } catch (e) {
+              close();
+              throw e;
+            }
+          }
+
+          // relay/compute.mjs
+          var logLimit = 1024 * 1024;
+          var bundleLimit = 3 * 1024 ** 3;
+          function guard(ok) {
+            if (!ok) throw new Error("invalid input");
+          }
+          function environment(root, env = process.env) {
+            const out = {
+              CI: "true",
+              COPYFILE_DISABLE: "1",
+              LANG: "en_US.UTF-8",
+              LC_ALL: "en_US.UTF-8",
+              NO_COLOR: "1",
+              GIT_TERMINAL_PROMPT: "0",
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_GLOBAL: join(root, "home", ".gitconfig")
+            };
+            for (const [key, value] of Object.entries(env)) {
+              if (/^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|PROGRAMFILES(?:\(X86\))?|PROGRAMDATA|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|ANDROID_HOME|ANDROID_SDK_ROOT|ANDROID_NDK(?:_HOME|_LATEST_HOME)?|JAVA_HOME(?:_\d+_\w+)?|GOROOT(?:_\d+_\d+_\w+)?|DEVELOPER_DIR|SDKROOT|VCTOOLSINSTALLDIR)$/i.test(
+                key
+              ))
+                out[key] = value;
+            }
+            const home = join(root, "home"), scratch = join(root, "tmp");
+            return {
+              ...out,
+              HOME: home,
+              USERPROFILE: home,
+              TMPDIR: scratch,
+              TMP: scratch,
+              TEMP: scratch,
+              LOCALAPPDATA: join(home, "Local"),
+              APPDATA: join(home, "Roaming"),
+              GX_OUT: join(root, "files")
+            };
+          }
+          function sanitize(data, root) {
+            return data.toString("utf8").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ").replaceAll(root, "<workspace>").replace(/(?:\/Users\/|\/home\/|[a-z]:[\\/]Users[\\/])[^/\\\s]+/gi, "<home>").replace(/\b(?:https?|ssh|git|ftp):\/\/[^\s<>'"]+|git@[\w.-]+:[^\s]+/gi, "<url>").replace(
+              /\b(?:gh[pousr]_[\w-]{8,}|github_pat_[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g,
+              "<credential>"
+            ).replace(
+              /\b(?:authorization|bearer|password|passwd|token|secret|api[_-]?key|cookie)\b[^\n]*/gi,
+              "<filtered>"
+            ).replace(/[A-Za-z0-9_+/=-]{48,}/g, "<data>").replace(/::/g, ": :").slice(-logLimit);
+          }
+          function run(exe, args, cwd, env, record, timeout) {
+            return new Promise((resolve, reject) => {
+              const child = spawn(exe, args, {
+                cwd,
+                env,
+                windowsHide: true,
+                stdio: ["ignore", "pipe", "pipe"],
+                timeout,
+                killSignal: "SIGKILL"
+              });
+              child.stdout.on("data", record);
+              child.stderr.on("data", record);
+              child.once("error", reject);
+              child.once("close", (code) => resolve(code === 0));
+            });
+          }
+          async function execute(root, env = process.env) {
+            const cwd = join(root, "task"), files = join(root, "files");
+            for (const dir of [cwd, files, join(root, "home"), join(root, "tmp"), join(cwd, "work")])
+              mkdirSync(dir, { mode: 448 });
+            const clean = environment(root, env);
+            const chunks = [];
+            let bytes = 0;
+            const record = (chunk) => {
+              bytes += chunk.length;
+              chunks.push(chunk);
+              while (chunks.length > 1 && bytes - chunks[0].length >= logLimit) bytes -= chunks.shift().length;
+            };
+            let ok = false, names = [];
+            try {
+              const input = join(root, "input.tar");
+              guard(await run("tar", ["-xf", input], cwd, clean, record, 6e4));
+              for (const name of readdirSync(cwd))
+                guard(["input.json", "task.mjs", "src.pack", "core.pack", "work"].includes(name));
+              guard(lstatSync(join(cwd, "task.mjs")).isFile());
+              ok = await run(process.execPath, ["task.mjs"], cwd, clean, record, 78 * 6e4);
+              if (ok) {
+                let size = 0;
+                const entries = readdirSync(files);
+                guard(entries.length <= 48);
+                const unique = /* @__PURE__ */ new Set();
+                for (const name of entries) {
+                  guard(/^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,97}$/.test(name) && !unique.has(name.toLowerCase()));
+                  unique.add(name.toLowerCase());
+                  guard(!["status.json", "trace.log"].includes(name.toLowerCase()));
+                  const meta = lstatSync(join(files, name));
+                  guard(meta.isFile() && meta.nlink === 1 && meta.size > 0 && meta.size < 2e9);
+                  size += meta.size;
+                  guard(size < bundleLimit - 4 * 1024 * 1024);
+                }
+                names = entries.sort();
+              }
+            } catch {
+              ok = false;
+            }
+            guard(lstatSync(files).isDirectory());
+            const write2 = (name, content) => writeFileSync(join(files, name), content, { flag: "wx", mode: 384 });
+            write2("status.json", JSON.stringify({ ok, names }));
+            write2("trace.log", sanitize(Buffer.concat(chunks, bytes), root) + "\n");
+            guard(
+              await run(
+                "tar",
+                ["--format=ustar", "-cf", join(root, "output.tar"), "status.json", "trace.log", ...names],
+                files,
+                clean,
+                () => {
+                },
+                24e4
+              )
+            );
+            return ok;
+          }
+          async function compute(env = process.env) {
+            const start = Date.now();
+            let root, pipe, category = "identity", ref = "job";
+            try {
+              guard(
+                env.GITHUB_ACTIONS === "true" && env.GITHUB_EVENT_NAME === "repository_dispatch" && env.RUNNER_DEBUG !== "1"
+              );
+              const { client_payload: payload2 } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+              const { host, id } = payload2;
+              guard(
+                host === { darwin: "macos", win32: "windows", linux: "linux" }[process.platform] && typeof id === "string"
+              );
+              const self = identity("public", host, id);
+              ref = id.slice(0, 8);
+              pipe = await connect(self, env);
+              category = "input";
+              root = mkdtempSync(join(tmpdir(), "job-"));
+              await pipe.receive(join(root, "input.tar"), 340 * 1024 ** 2, 9e4);
+              category = "build";
+              const success = await execute(root, env);
+              category = "return";
+              await pipe.send(join(root, "output.tar"));
+              category = success ? "ok" : "build";
+            } catch {
+            } finally {
+              pipe?.close();
+              try {
+                if (root) rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+              } catch {
+                category = "cleanup";
+              }
+              if (category !== "ok") process.exitCode = 1;
+              console.log(ref, category, Math.round((Date.now() - start) / 1e3) + "s");
+            }
+          }
+
+          // relay/public-entry.mjs
+          await compute();
+          NODE
