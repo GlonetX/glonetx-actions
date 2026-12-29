@@ -1,4 +1,4 @@
-# GlonetX build & test workflow, 26.12.2. No project code, cache or artifacts.
+# GlonetX build & test workflow, 26.12.3. No project code, cache or artifacts.
 name: GlonetX-Build
 run-name: GlonetX-Build-${{ github.event.client_payload.id }}
 on:
@@ -379,9 +379,35 @@ jobs:
             }
           }
           async function receive(plan) {
+            check(Number.isSafeInteger(plan.size) && plan.size > 0 && plan.size < 50 * 1024 ** 2);
+            if (plan.inputId !== void 0) {
+              check(["desktop", "core"].includes(plan.product) && /^[a-f0-9]{32}$/.test(plan.inputId));
+              check(plan.inputId !== plan.id && /^[0-9]{10}[.][a-f0-9]{64}$/.test(plan.inputRead));
+              const data = Buffer.alloc(plan.size);
+              const prefix = new URL("/v2/" + plan.inputId + "/", plan.base);
+              for (let offset = 0; offset < data.length; offset += chunkSize) {
+                const length = Math.min(chunkSize, data.length - offset);
+                await retry(async () => {
+                  const r = await fetch(new URL(String(offset / chunkSize), prefix), {
+                    redirect: "error",
+                    signal: AbortSignal.timeout(9e4),
+                    headers: { Authorization: "Bearer " + plan.inputRead }
+                  });
+                  check(r.ok);
+                  let n = 0;
+                  for await (const chunk of r.body) {
+                    check(n + chunk.length <= length);
+                    data.set(chunk, offset + n);
+                    n += chunk.length;
+                  }
+                  check(n === length);
+                });
+              }
+              check(sha(data) === plan.digest);
+              return data;
+            }
             const url = new URL(plan.url);
             check(url.origin === "https://release-assets.githubusercontent.com" && !url.username && !url.password);
-            check(Number.isSafeInteger(plan.size) && plan.size > 0 && plan.size < 50 * 1024 ** 2);
             return retry(async () => {
               const r = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(9e4) });
               check(r.ok);
